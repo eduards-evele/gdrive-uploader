@@ -1,20 +1,28 @@
 from __future__ import print_function
 import os
-import csv
-import io
-import requests
+import json
 from datetime import datetime
+
+import requests
 from googleapiclient.discovery import build
 from google.oauth2 import service_account
 
 # --- Configuration ---
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
-SPREADSHEET_ID = os.getenv('GOOGLE_SHEET_ID')
-SHEET_NAMES = os.getenv('SHEETS')       # Semicolon separated (e.g., "Sheet1")
-ENDPOINTS = os.getenv('ENDPOINT')       # Semicolon separated URLs
-LOCAL_BACKUP_DIR = os.getenv('LOCAL_BACKUP_DIR', '')  # Semicolon separated directories (must match endpoint count)
+SPREADSHEET_ID = os.getenv('GOOGLE_SHEET_ID', '1cvqd2KckyQbIqtE6LlQ0dNnrTZ8PD7mzI_Ig13dvyr8')
+SHEET_NAMES = os.getenv('SHEETS', 'Sheet1')       # Semicolon separated (e.g., "Sheet1")
+ENDPOINTS = os.getenv('ENDPOINT', 'http://127.0.0.1:8000/exportJournal?asJson=true')       # Semicolon separated URLs
+LOCAL_BACKUP_DIR = os.getenv('LOCAL_BACKUP_DIR', '/home/eduards')  # Semicolon separated directories (must match endpoint count)
 SERVICE_ACCOUNT_FILE = "credentials.json"
+
+UPDATED_AT_HEADER = "updated at"
+STATUS_HEADER = "status"
+DELETED = "deleted"
+REQUEST_TIMEOUT = 30
+
+
+# --- Helpers ---
 
 def authenticate():
     """Authenticates and returns the Sheets service."""
@@ -23,139 +31,156 @@ def authenticate():
     )
     return build("sheets", "v4", credentials=creds)
 
-def save_locally(content, backup_dir):
-    """Saves CSV content to specified directory with timestamp."""
-    if not backup_dir:
-        return
 
-    if not os.path.exists(backup_dir):
-        try:
-            os.makedirs(backup_dir)
-        except OSError as e:
-            print(f"❌ Could not create backup directory: {e}")
-            return
+def now_str():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    timestamp = datetime.now().strftime("%Y_%m_%d_%H%M%S")
-    filename = f"data_backup_{timestamp}.csv"
-    filepath = os.path.join(backup_dir, filename)
 
-    try:
-        with open(filepath, 'w', encoding='utf-8') as f:
-            f.write(content)
-        print(f"💾 Saved locally: {filepath}")
-    except Exception as e:
-        print(f"❌ Error saving local file: {e}")
+def col_letter(idx):
+    """0-based column index -> A1 column letter (0 -> A, 26 -> AA)."""
+    idx += 1
+    s = ''
+    while idx:
+        idx, r = divmod(idx - 1, 26)
+        s = chr(65 + r) + s
+    return s
 
-def get_max_id(rows, id_col_index=0):
-    """Finds the maximum integer ID in a list of rows."""
-    max_id = 0
-    for row in rows:
-        try:
-            if len(row) > id_col_index:
-                val = int(row[id_col_index])
-                if val > max_id:
-                    max_id = val
-        except ValueError:
-            continue
-    return max_id
+
+def quote_sheet(name):
+    """Quote a sheet name for A1 notation (needed for names with spaces etc.)."""
+    return "'" + name.replace("'", "''") + "'"
+
+
+def to_cell(v):
+    """Convert a value to the string form Sheets returns when reading (for comparison)."""
+    if v is None:
+        return ''
+    if isinstance(v, bool):
+        return 'TRUE' if v else 'FALSE'
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, ensure_ascii=False)
+    return str(v)
+
+
+def to_write(v):
+    """Convert a value to something the Sheets API accepts (keeps numbers/bools as-is)."""
+    if v is None:
+        return ''
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, ensure_ascii=False)
+    return v
+
 
 def normalize_row(row, column_count):
-    """Normalize row to have consistent length by padding with empty strings."""
+    """Truncate to column_count (drops timestamp/status cells), then pad with ''."""
+    row = list(row)[:column_count]
     return row + [''] * (column_count - len(row))
 
+
 def rows_are_different(row1, row2, column_count):
-    """Compare two rows after normalizing their length."""
-    norm_row1 = normalize_row(row1, column_count)
-    norm_row2 = normalize_row(row2, column_count)
-    return norm_row1 != norm_row2
+    """Type-safe comparison of the data columns of two rows."""
+    a = [to_cell(c) for c in normalize_row(row1, column_count)]
+    b = [to_cell(c) for c in normalize_row(row2, column_count)]
+    return a != b
+
 
 def merge_rows(existing_row, new_row, column_count):
     """
-    Merge two rows, preserving existing data when new row has empty columns.
-    Returns a normalized row where:
-    - Non-empty values from new_row are used
-    - Empty values in new_row preserve the existing_row values
+    Use non-empty values from new_row; keep existing values where new_row is empty.
+    Only the data columns are returned (timestamp/status are not included).
     """
     norm_existing = normalize_row(existing_row, column_count)
     norm_new = normalize_row(new_row, column_count)
+    return [n if to_cell(n) != '' else e for e, n in zip(norm_existing, norm_new)]
 
-    merged = []
-    for i in range(column_count):
-        # Use new value if it's non-empty, otherwise keep existing
-        if norm_new[i] and norm_new[i].strip():
-            merged.append(norm_new[i])
-        else:
-            merged.append(norm_existing[i])
 
-    return merged
+def is_marked_deleted(row, column_count):
+    """True if the status cell (column_count + 1) says 'deleted'."""
+    status_idx = column_count + 1
+    return len(row) > status_idx and to_cell(row[status_idx]).strip().lower() == DELETED
+
+
+def tail_is_malformed(row, column_count):
+    """
+    A well-formed row has at most column_count + 2 cells (data, updated at, status).
+    Anything longer comes from the old bug (stacked timestamps / 'deleted' cells).
+    """
+    return len(row) > column_count + 2
+
+
+def build_tail(existing_row, column_count, timestamp, status):
+    """
+    Cells to write from column index column_count onward: [timestamp, status],
+    plus empty strings to wipe any junk cells left over from the old bug.
+    """
+    junk = max(0, len(existing_row) - (column_count + 2))
+    return [timestamp, status] + [''] * junk
+
+
+def download_rows(url):
+    response = requests.get(url, timeout=REQUEST_TIMEOUT)
+    response.raise_for_status()
+    return response.json()
+
+
+# --- Main logic ---
 
 def process_and_update(service, endpoints, sheet_names):
-    url_list = endpoints.split(';')
-    sheet_list = sheet_names.split(';')
-    backup_dir_list = LOCAL_BACKUP_DIR.split(';') if LOCAL_BACKUP_DIR else []
+    if not SPREADSHEET_ID:
+        raise ValueError("GOOGLE_SHEET_ID is not set")
+    if not endpoints:
+        raise ValueError("ENDPOINT is not set")
 
-    # Validate that all lists have matching lengths
+    url_list = [u.strip() for u in endpoints.split(';') if u.strip()]
+    sheet_list = [s.strip() for s in sheet_names.split(';') if s.strip()]
+
     if len(url_list) != len(sheet_list):
         raise ValueError(
             f"Endpoint count ({len(url_list)}) does not match sheet count ({len(sheet_list)})"
         )
 
-    if backup_dir_list and len(backup_dir_list) != len(url_list):
-        raise ValueError(
-            f"Backup directory count ({len(backup_dir_list)}) does not match endpoint count ({len(url_list)})"
-        )
-
-    for i in range(len(url_list)):
-        url = url_list[i]
-        target_sheet_name = sheet_list[i]
-        
+    for url, target_sheet_name in zip(url_list, sheet_list):
         print(f"\n--- Processing {target_sheet_name} ---")
+        sheet_ref = quote_sheet(target_sheet_name)
 
-        # 1. Download Content
+        # 1. Download content
         try:
             print(f"Downloading from: {url}")
-            response = requests.get(url)
-            response.raise_for_status()
-            csv_content = response.content.decode("utf-8")
+            json_rows = download_rows(url)
         except Exception as e:
             print(f"❌ Error downloading {url}: {e}")
             continue
 
-        # 2. Save to Local Disk (Restored Feature)
-        backup_dir = backup_dir_list[i] if backup_dir_list else None
-        save_locally(csv_content, backup_dir)
-
-        # 3. Parse CSV for Sheets Update
-        csv_reader = csv.reader(io.StringIO(csv_content))
-        csv_rows = list(csv_reader)
-        
-        if not csv_rows:
-            print("⚠️ CSV is empty, skipping update.")
+        if not json_rows:
+            print("⚠️ Output is empty, skipping update.")
             continue
 
-        header = csv_rows[0]
-        new_data_rows = csv_rows[1:]
+        # Keep column order stable: always build rows from the header keys
+        header = list(json_rows[0].keys())
         column_count = len(header)
+        new_data_rows = [[to_write(row.get(k)) for k in header] for row in json_rows]
 
-        # 4. Fetch Existing Sheet Data
+        # 2. Fetch existing sheet data
         try:
             result = service.spreadsheets().values().get(
                 spreadsheetId=SPREADSHEET_ID,
-                range=target_sheet_name
+                range=sheet_ref
             ).execute()
             existing_values = result.get('values', [])
         except Exception as e:
             print(f"❌ Error reading Google Sheet: {e}")
             continue
 
-        # 5. Process Rows - Detect New, Changed, and Deleted Rows
         rows_to_append = []
-        rows_to_update = []
-        rows_to_mark_deleted = []
+        rows_to_update = []        # (sheet_row_index, new_row, existing_row)
+        rows_to_mark_deleted = []  # (sheet_row_index, existing_row)
 
+        # 3. Detect new, changed and deleted rows
         if not existing_values:
-            print("Sheet is empty. Appending all data.")
-            rows_to_append = csv_rows # Includes header
+            print("Sheet is empty. Appending header and all data.")
+            rows_to_append = [header + [UPDATED_AT_HEADER, STATUS_HEADER]] + new_data_rows
         else:
             # Detect ID column index
             try:
@@ -163,84 +188,67 @@ def process_and_update(service, endpoints, sheet_names):
             except ValueError:
                 id_col_idx = 0
 
-            # Build a dictionary of existing rows: {id: (row_index, row_data)}
-            existing_data_only = existing_values[1:] if len(existing_values) > 0 else []
+            # {id: (1-based sheet row number, row_data)}
             existing_rows_map = {}
-
-            for idx, row in enumerate(existing_data_only):
+            for idx, row in enumerate(existing_values[1:]):
                 try:
                     if len(row) > id_col_idx:
                         row_id = int(row[id_col_idx])
-                        # Store 0-based data row index (header is row 0, first data row is row 1)
-                        existing_rows_map[row_id] = (idx + 2, row)  # +2 because: +1 for header, +1 for 1-based indexing
+                        existing_rows_map[row_id] = (idx + 2, row)  # +1 header, +1 for 1-based
                 except (ValueError, IndexError):
-                    continue
+                    continue  # separator rows, blank rows, etc.
 
             print(f"Found {len(existing_rows_map)} existing rows with valid IDs")
 
-            # Build set of CSV IDs for deletion detection
-            csv_ids = set()
+            # IDs present in the source
+            source_ids = set()
             for row in new_data_rows:
                 try:
-                    if len(row) > id_col_idx:
-                        csv_ids.add(int(row[id_col_idx]))
-                except (ValueError, IndexError):
+                    source_ids.add(int(row[id_col_idx]))
+                except (ValueError, TypeError, IndexError):
                     continue
 
-            # Status column is at index column_count + 1 (after "updated at" column)
-            status_col_idx = column_count + 1
-
-            # Process each CSV row
+            # New / changed / restored rows
             for row in new_data_rows:
                 try:
-                    if len(row) > id_col_idx:
-                        row_id = int(row[id_col_idx])
-
-                        if row_id in existing_rows_map:
-                            # ID exists - check if data has changed
-                            sheet_row_index, existing_row = existing_rows_map[row_id]
-
-                            # Check if row was previously marked as deleted
-                            was_deleted = (len(existing_row) > status_col_idx and
-                                          existing_row[status_col_idx].lower() == 'deleted')
-
-                            if rows_are_different(existing_row, row, column_count) or was_deleted:
-                                # Store both the row index and the existing row for merging
-                                rows_to_update.append((sheet_row_index, row, existing_row))
-                        else:
-                            # New ID - append it
-                            rows_to_append.append(row)
-                except (ValueError, IndexError):
+                    row_id = int(row[id_col_idx])
+                except (ValueError, TypeError, IndexError):
                     continue
 
-            # Detect rows in Google Sheets that are missing from CSV (deleted)
+                if row_id in existing_rows_map:
+                    sheet_row_index, existing_row = existing_rows_map[row_id]
+                    was_deleted = any(
+                        to_cell(c).strip().lower() == DELETED
+                        for c in existing_row[column_count:]
+                    )
+                    if (rows_are_different(existing_row, row, column_count)
+                            or was_deleted
+                            or tail_is_malformed(existing_row, column_count)):
+                        rows_to_update.append((sheet_row_index, row, existing_row))
+                else:
+                    rows_to_append.append(row)
+
+            # Rows missing from the source -> mark as deleted (once)
             for row_id, (sheet_row_index, existing_row) in existing_rows_map.items():
-                if row_id not in csv_ids:
-                    # Skip if already marked as deleted
-                    already_deleted = (len(existing_row) > status_col_idx and
-                                      existing_row[status_col_idx].lower() == 'deleted')
-                    if not already_deleted:
-                        rows_to_mark_deleted.append((sheet_row_index, existing_row))
+                if row_id in source_ids:
+                    continue
+                if (is_marked_deleted(existing_row, column_count)
+                        and not tail_is_malformed(existing_row, column_count)):
+                    continue  # already correctly marked
+                rows_to_mark_deleted.append((sheet_row_index, existing_row))
 
-        # 6. Update Changed Rows
+        # 4. Update changed rows
         if rows_to_update:
             print(f"Updating {len(rows_to_update)} changed rows...")
-
-            update_timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            timestamp = now_str()
             batch_data = []
             for row_index, new_row_data, existing_row_data in rows_to_update:
-                # Merge rows: use new values where non-empty, preserve existing where CSV is empty
-                merged_row = merge_rows(existing_row_data, new_row_data, column_count)
-
-                # Append "updated at" timestamp and clear status (row is active)
-                merged_row.append(update_timestamp)
-                merged_row.append('')  # Status column - empty means active
-
-                # Create range like "Sheet1!A2:Z2" for the specific row
-                range_name = f"{target_sheet_name}!A{row_index}"
+                merged = merge_rows(existing_row_data, new_row_data, column_count)
+                # data + updated at + empty status (active) + wipe any junk cells
+                full_row = merged + build_tail(existing_row_data, column_count, timestamp, '')
                 batch_data.append({
-                    'range': range_name,
-                    'values': [merged_row]
+                    'range': f"{sheet_ref}!A{row_index}",
+                    'values': [full_row]
                 })
 
             try:
@@ -252,24 +260,16 @@ def process_and_update(service, endpoints, sheet_names):
             except Exception as e:
                 print(f"❌ Error updating rows: {e}")
 
-        # 7. Mark Deleted Rows (in Google Sheets but not in CSV)
+        # 5. Mark deleted rows (write only the timestamp + status cells)
         if rows_to_mark_deleted:
             print(f"Marking {len(rows_to_mark_deleted)} rows as deleted...")
-
-            update_timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            timestamp = now_str()
             batch_data = []
             for row_index, existing_row_data in rows_to_mark_deleted:
-                # Normalize the row to have consistent column count
-                normalized_row = normalize_row(existing_row_data, column_count)
-
-                # Append "updated at" timestamp and "deleted" status
-                normalized_row.append(update_timestamp)
-                normalized_row.append('deleted')
-
-                range_name = f"{target_sheet_name}!A{row_index}"
+                tail = build_tail(existing_row_data, column_count, timestamp, DELETED)
                 batch_data.append({
-                    'range': range_name,
-                    'values': [normalized_row]
+                    'range': f"{sheet_ref}!{col_letter(column_count)}{row_index}",
+                    'values': [tail]
                 })
 
             try:
@@ -281,21 +281,18 @@ def process_and_update(service, endpoints, sheet_names):
             except Exception as e:
                 print(f"❌ Error marking deleted rows: {e}")
 
-        # 8. Append New Rows + Timestamp Separator
+        # 6. Append new rows + timestamp separator
         if rows_to_append:
-            print(f"Appending {len(rows_to_append)} new rows...")
+            data_count = len(rows_to_append) - (1 if not existing_values else 0)
+            print(f"Appending {data_count} new rows...")
 
-            # Create timestamp row: ["journal updated at ...", "", "", ...]
-            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            message = f"journal updated at {timestamp}"
-            separator_row = [message] + [""] * (column_count - 1)
-
+            separator_row = [f"journal updated at {now_str()}"] + [""] * (column_count - 1)
             rows_to_append.append(separator_row)
 
             try:
                 service.spreadsheets().values().append(
                     spreadsheetId=SPREADSHEET_ID,
-                    range=target_sheet_name,
+                    range=sheet_ref,
                     valueInputOption="RAW",
                     insertDataOption="INSERT_ROWS",
                     body={"values": rows_to_append}
@@ -303,13 +300,14 @@ def process_and_update(service, endpoints, sheet_names):
                 print("✅ Data and timestamp appended successfully.")
             except Exception as e:
                 print(f"❌ Error appending to Sheet: {e}")
-        else:
-            if not rows_to_update and not rows_to_mark_deleted:
-                print("No new, changed, or deleted data found.")
+        elif not rows_to_update and not rows_to_mark_deleted:
+            print("No new, changed, or deleted data found.")
+
 
 def main():
     service = authenticate()
     process_and_update(service, ENDPOINTS, SHEET_NAMES)
+
 
 if __name__ == '__main__':
     main()
