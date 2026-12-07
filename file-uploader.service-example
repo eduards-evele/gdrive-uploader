@@ -8,9 +8,10 @@ User=user
 WorkingDirectory=/path/to/script
 
 Environment=GOOGLE_SHEET_ID=
-Environment=ENDPOINT=
+Environment=SQLITE_PATH=
+Environment=TABLES=
+Environment=COLUMNS=
 Environment=SHEETS=
-Environment=LOCAL_BACKUP_DIR=
 ExecStart=/path/to/script/venv/bin/python /path/to/script/main.py
 
 StandardOutput=journal
